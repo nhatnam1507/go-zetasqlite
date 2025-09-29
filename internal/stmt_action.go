@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
+	"regexp"
 	"strings"
+	"time"
 
 	ast "github.com/goccy/go-zetasql/resolved_ast"
+	"github.com/goccy/go-zetasql/types"
 )
 
 type StmtAction interface {
@@ -542,4 +545,314 @@ func (a *MergeStmtAction) Args() []interface{} {
 
 func (a *MergeStmtAction) Cleanup(ctx context.Context, conn *Conn) error {
 	return nil
+}
+
+type AlterStmtAction struct {
+	query          string
+	args           []interface{}
+	catalog        *Catalog
+	tableName      string
+	formattedQuery string
+	operationType  AlterOperationType
+}
+
+func (a *AlterStmtAction) Prepare(ctx context.Context, conn *Conn) (driver.Stmt, error) {
+	switch a.operationType {
+	case AlterTableSetOptions, AlterTableSetDefaultCollate, AlterTableAddColumn,
+		AlterTableDropColumn, AlterColumnRename, AlterColumnSetDataType,
+		AlterColumnSetDefault, AlterColumnDropDefault, AlterColumnDropNotNull,
+		AlterTableRenameTo:
+		// Simple Action Pattern - no preparation needed
+		// All ALTER operations use AlterStmtAction.ExecContext directly
+		return nil, nil
+	default:
+		return nil, fmt.Errorf("unsupported ALTER operation: %v", a.operationType)
+	}
+}
+
+func (a *AlterStmtAction) ExecContext(ctx context.Context, conn *Conn) (driver.Result, error) {
+	if err := a.exec(ctx, conn); err != nil {
+		return nil, err
+	}
+	return &Result{conn: conn}, nil
+}
+
+func (a *AlterStmtAction) QueryContext(ctx context.Context, conn *Conn) (*Rows, error) {
+	if err := a.exec(ctx, conn); err != nil {
+		return nil, err
+	}
+	return &Rows{conn: conn}, nil
+}
+
+func (a *AlterStmtAction) Args() []interface{} {
+	return a.args
+}
+
+func (a *AlterStmtAction) Cleanup(ctx context.Context, conn *Conn) error {
+	return nil
+}
+
+func (a *AlterStmtAction) exec(ctx context.Context, conn *Conn) error {
+	// Execute the ALTER SQL directly (like DMLStmtAction)
+	if _, err := conn.ExecContext(ctx, a.formattedQuery, a.args...); err != nil {
+		return fmt.Errorf("failed to exec %s: %w", a.query, err)
+	}
+
+	// Update catalog based on operation type (like DropStmtAction)
+	return a.updateCatalogForOperation(ctx, conn)
+}
+
+func (a *AlterStmtAction) updateCatalogForOperation(ctx context.Context, conn *Conn) error {
+	existingSpec, exists := a.catalog.tableMap[a.tableName]
+	if !exists {
+		return fmt.Errorf("table %s not found in catalog", a.tableName)
+	}
+
+	switch a.operationType {
+	case AlterTableSetOptions, AlterTableSetDefaultCollate:
+		// Simple timestamp update (like TruncateStmtAction)
+		existingSpec.UpdatedAt = time.Now()
+		return a.catalog.Sync(ctx, conn)
+	case AlterTableAddColumn:
+		return a.handleAddColumn(ctx, conn, existingSpec)
+	case AlterTableDropColumn:
+		return a.handleDropColumn(ctx, conn, existingSpec)
+	case AlterColumnRename:
+		return a.handleRenameColumn(ctx, conn, existingSpec)
+	case AlterColumnSetDataType:
+		return a.handleSetDataType(ctx, conn, existingSpec)
+	case AlterColumnSetDefault:
+		return a.handleSetDefault(ctx, conn, existingSpec)
+	case AlterColumnDropDefault:
+		return a.handleDropDefault(ctx, conn, existingSpec)
+	case AlterColumnDropNotNull:
+		return a.handleDropNotNull(ctx, conn, existingSpec)
+	case AlterTableRenameTo:
+		return a.handleRenameTable(ctx, conn, existingSpec)
+	default:
+		return fmt.Errorf("unsupported ALTER operation: %v", a.operationType)
+	}
+}
+
+// Operation handlers for different ALTER TABLE operations
+func (a *AlterStmtAction) handleAddColumn(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	newColumn := a.parseAddColumnFromSQL(a.formattedQuery)
+	if newColumn == nil {
+		return fmt.Errorf("failed to parse ADD COLUMN statement")
+	}
+
+	// Add to existing TableSpec.Columns
+	spec.Columns = append(spec.Columns, newColumn)
+	spec.UpdatedAt = time.Now()
+
+	// Use catalog.UpdateTableSpec method to update both catalog and persist changes
+	// This follows the same pattern as Create and Delete operations
+	if err := a.catalog.UpdateTableSpec(ctx, conn, spec); err != nil {
+		return fmt.Errorf("failed to update table spec with new column: %w", err)
+	}
+
+	return nil
+}
+
+func (a *AlterStmtAction) handleDropColumn(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	columnName := a.extractColumnNameFromSQL(a.formattedQuery)
+	if columnName == "" {
+		return fmt.Errorf("failed to parse DROP COLUMN statement")
+	}
+
+	// Remove from existing TableSpec.Columns
+	for i, col := range spec.Columns {
+		if col.Name == columnName {
+			spec.Columns = append(spec.Columns[:i], spec.Columns[i+1:]...)
+			break
+		}
+	}
+	spec.UpdatedAt = time.Now()
+
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleRenameColumn(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	oldName, newName := a.extractRenameColumnFromSQL(a.formattedQuery)
+	if oldName == "" || newName == "" {
+		return fmt.Errorf("failed to parse RENAME COLUMN statement")
+	}
+
+	// Update existing ColumnSpec.Name
+	for _, col := range spec.Columns {
+		if col.Name == oldName {
+			col.Name = newName
+			break
+		}
+	}
+	spec.UpdatedAt = time.Now()
+
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleSetDataType(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	columnName, newType := a.extractSetDataTypeFromSQL(a.formattedQuery)
+	if columnName == "" || newType == nil {
+		return fmt.Errorf("failed to parse SET DATA TYPE statement")
+	}
+
+	// Update existing ColumnSpec.Type
+	for _, col := range spec.Columns {
+		if col.Name == columnName {
+			col.Type = newType
+			break
+		}
+	}
+	spec.UpdatedAt = time.Now()
+
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleSetDefault(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	// TODO: Implement when DEFAULT support is added to ColumnSpec
+	spec.UpdatedAt = time.Now()
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleDropDefault(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	// TODO: Implement when DEFAULT support is added to ColumnSpec
+	spec.UpdatedAt = time.Now()
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleDropNotNull(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	columnName := a.extractColumnNameFromSQL(a.formattedQuery)
+	if columnName == "" {
+		return fmt.Errorf("failed to parse DROP NOT NULL statement")
+	}
+
+	// Update existing ColumnSpec.IsNotNull
+	for _, col := range spec.Columns {
+		if col.Name == columnName {
+			col.IsNotNull = false
+			break
+		}
+	}
+	spec.UpdatedAt = time.Now()
+
+	return a.catalog.Sync(ctx, conn)
+}
+
+func (a *AlterStmtAction) handleRenameTable(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	newTableName := a.extractNewTableNameFromSQL(a.formattedQuery)
+	if newTableName == "" {
+		return fmt.Errorf("failed to parse RENAME TO statement")
+	}
+
+	// Update existing TableSpec.NamePath
+	spec.NamePath[len(spec.NamePath)-1] = newTableName
+	spec.UpdatedAt = time.Now()
+
+	// Update catalog map (like DropStmtAction)
+	delete(a.catalog.tableMap, a.tableName)
+	a.catalog.tableMap[spec.TableName()] = spec
+
+	return a.catalog.Sync(ctx, conn)
+}
+
+// SQL parsing helpers
+func (a *AlterStmtAction) parseAddColumnFromSQL(sql string) *ColumnSpec {
+	// Updated regex to handle backticks around column names and capture full type name
+	re := regexp.MustCompile("ADD COLUMN\\s+`([^`]+)`\\s+([A-Z0-9_]+)")
+	matches := re.FindStringSubmatch(sql)
+	if len(matches) < 3 {
+		return nil
+	}
+
+	columnType := &Type{Name: matches[2], Kind: mapBigQueryTypeToZetaSQLType(matches[2])}
+	column := &ColumnSpec{
+		Name:      matches[1],
+		Type:      columnType,
+		IsNotNull: false,
+	}
+	return column
+}
+
+func (a *AlterStmtAction) extractColumnNameFromSQL(sql string) string {
+	patterns := []string{
+		`DROP COLUMN\s+(\w+)`,
+		`RENAME COLUMN\s+(\w+)`,
+		`ALTER COLUMN\s+(\w+)`,
+	}
+
+	for _, pattern := range patterns {
+		re := regexp.MustCompile(pattern)
+		matches := re.FindStringSubmatch(sql)
+		if len(matches) > 1 {
+			return matches[1]
+		}
+	}
+	return ""
+}
+
+func (a *AlterStmtAction) extractRenameColumnFromSQL(sql string) (string, string) {
+	re := regexp.MustCompile(`RENAME COLUMN\s+(\w+)\s+TO\s+(\w+)`)
+	matches := re.FindStringSubmatch(sql)
+	if len(matches) >= 3 {
+		return matches[1], matches[2]
+	}
+	return "", ""
+}
+
+func (a *AlterStmtAction) extractSetDataTypeFromSQL(sql string) (string, *Type) {
+	re := regexp.MustCompile(`ALTER COLUMN\s+(\w+)\s+SET DATA TYPE\s+(\w+)`)
+	matches := re.FindStringSubmatch(sql)
+	if len(matches) >= 3 {
+		return matches[1], &Type{Name: matches[2], Kind: mapBigQueryTypeToZetaSQLType(matches[2])}
+	}
+	return "", nil
+}
+
+func (a *AlterStmtAction) extractNewTableNameFromSQL(sql string) string {
+	re := regexp.MustCompile(`RENAME TO\s+(\w+)`)
+	matches := re.FindStringSubmatch(sql)
+	if len(matches) > 1 {
+		return matches[1]
+	}
+	return ""
+}
+
+// Helper function to map BigQuery types to ZetaSQL types
+func mapBigQueryTypeToZetaSQLType(bigQueryType string) int {
+	switch strings.ToUpper(bigQueryType) {
+	case "INT64":
+		return int(types.INT64)
+	case "INT32":
+		return int(types.INT32)
+	case "INTEGER":
+		return int(types.INT64) // INTEGER maps to INT64 in ZetaSQL
+	case "FLOAT64":
+		return int(types.DOUBLE)
+	case "FLOAT32":
+		return int(types.FLOAT)
+	case "STRING":
+		return int(types.STRING)
+	case "BOOL":
+		return int(types.BOOL)
+	case "BYTES":
+		return int(types.BYTES)
+	case "DATE":
+		return int(types.DATE)
+	case "DATETIME":
+		return int(types.DATETIME)
+	case "TIME":
+		return int(types.TIME)
+	case "TIMESTAMP":
+		return int(types.TIMESTAMP)
+	case "NUMERIC":
+		return int(types.NUMERIC)
+	case "BIGNUMERIC":
+		return int(types.BIG_NUMERIC)
+	case "JSON":
+		return int(types.JSON)
+	case "GEOGRAPHY":
+		return int(types.GEOGRAPHY)
+	default:
+		return int(types.STRING) // Default to STRING for unknown types
+	}
 }

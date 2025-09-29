@@ -94,6 +94,7 @@ func newAnalyzerOptions() (*zetasql.AnalyzerOptions, error) {
 		ast.CreateTableFunctionStmt,
 		ast.CreateViewStmt,
 		ast.DropFunctionStmt,
+		ast.AlterTableStmt,
 	})
 	// Enable QUALIFY without WHERE
 	// https://github.com/google/zetasql/issues/124
@@ -291,6 +292,8 @@ func (a *Analyzer) newStmtAction(ctx context.Context, query string, args []drive
 		return a.newBeginStmtAction(ctx, query, args, node)
 	case ast.CommitStmt:
 		return a.newCommitStmtAction(ctx, query, args, node)
+	case ast.AlterTableStmt:
+		return a.newAlterStmtAction(ctx, query, args, node.(*ast.AlterTableStmtNode))
 	}
 	return nil, fmt.Errorf("unsupported stmt %s", node.DebugString())
 }
@@ -683,6 +686,63 @@ func (a *Analyzer) newMergeStmtAction(ctx context.Context, _ string, args []driv
 	}
 	stmts = append(stmts, "DROP TABLE zetasqlite_merged_table")
 	return &MergeStmtAction{stmts: stmts}, nil
+}
+
+func (a *Analyzer) newAlterStmtAction(ctx context.Context, query string, args []driver.NamedValue, node *ast.AlterTableStmtNode) (*AlterStmtAction, error) {
+	// Format query (following existing pattern)
+	formattedQuery, err := newNode(node).FormatSQL(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to format query %s: %w", query, err)
+	}
+
+	// Get table name (following existing pattern)
+	tableName := a.namePath.format(node.NamePath())
+
+	// Detect operation type (simple string-based detection)
+	operationType := a.detectAlterOperation(formattedQuery)
+
+	// Get parameters and args (following existing pattern)
+	params := getParamsFromNode(node)
+	queryArgs, err := getArgsFromParams(args, params)
+	if err != nil {
+		return nil, err
+	}
+
+	// Create action (following existing pattern)
+	return &AlterStmtAction{
+		query:          query,
+		args:           queryArgs,
+		catalog:        a.catalog,
+		tableName:      tableName,
+		formattedQuery: formattedQuery,
+		operationType:  operationType,
+	}, nil
+}
+
+func (a *Analyzer) detectAlterOperation(sql string) AlterOperationType {
+	sqlUpper := strings.ToUpper(sql)
+
+	// Simple string-based detection (following existing patterns)
+	switch {
+	case strings.Contains(sqlUpper, "ADD COLUMN"):
+		return AlterTableAddColumn
+	case strings.Contains(sqlUpper, "DROP COLUMN"):
+		return AlterTableDropColumn
+	case strings.Contains(sqlUpper, "RENAME TO"):
+		return AlterTableRenameTo
+	case strings.Contains(sqlUpper, "RENAME COLUMN"):
+		return AlterColumnRename
+	case strings.Contains(sqlUpper, "ALTER COLUMN") && strings.Contains(sqlUpper, "SET DATA TYPE"):
+		return AlterColumnSetDataType
+	case strings.Contains(sqlUpper, "ALTER COLUMN") && strings.Contains(sqlUpper, "SET DEFAULT"):
+		return AlterColumnSetDefault
+	case strings.Contains(sqlUpper, "ALTER COLUMN") && strings.Contains(sqlUpper, "DROP DEFAULT"):
+		return AlterColumnDropDefault
+	case strings.Contains(sqlUpper, "ALTER COLUMN") && strings.Contains(sqlUpper, "DROP NOT NULL"):
+		return AlterColumnDropNotNull
+	default:
+		return AlterTableSetOptions
+	}
 }
 
 func getParamsFromNode(node ast.Node) []*ast.ParameterNode {
