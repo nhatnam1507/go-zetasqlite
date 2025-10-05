@@ -260,6 +260,39 @@ func (c *Catalog) DeleteTableSpec(ctx context.Context, conn *Conn, name string) 
 	return nil
 }
 
+func (c *Catalog) UpdateTableSpec(ctx context.Context, conn *Conn, spec *TableSpec) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Update the timestamp
+	spec.UpdatedAt = time.Now()
+
+	// Update the tableMap
+	c.tableMap[spec.TableName()] = spec
+
+	// Update the tables slice to include the updated spec
+	// Find and replace the existing spec in the tables slice
+	for i, table := range c.tables {
+		if table.TableName() == spec.TableName() {
+			c.tables[i] = spec
+			break
+		}
+	}
+
+	// Rebuild the ZetaSQL catalog to reflect changes
+	// This is the safest approach to avoid duplicate key errors
+	if err := c.resetCatalog(c.tables, c.functions); err != nil {
+		return err
+	}
+
+	// Persist changes to the database
+	if err := c.saveTableSpec(ctx, conn, spec); err != nil {
+		return err
+	}
+
+	return nil
+}
+
 func (c *Catalog) DeleteFunctionSpec(ctx context.Context, conn *Conn, name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

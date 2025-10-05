@@ -17,6 +17,26 @@ type NameWithType struct {
 	Type *Type  `json:"type"`
 }
 
+type AlterOperationType int
+
+const (
+	// Simple operations (Simple Action Pattern)
+	AlterTableSetOptions AlterOperationType = iota
+	AlterTableSetDefaultCollate
+
+	// Medium operations (Direct SQL Pattern)
+	AlterTableAddColumn
+	AlterTableDropColumn
+	AlterColumnRename
+	AlterColumnSetDataType
+	AlterColumnSetDefault
+	AlterColumnDropDefault
+	AlterColumnDropNotNull
+
+	// Complex operations (Spec-Based Pattern)
+	AlterTableRenameTo
+)
+
 func (t *NameWithType) FunctionArgumentType() (*types.FunctionArgumentType, error) {
 	if t.Type.SignatureKind != types.ArgTypeFixed {
 		return types.NewTemplatedFunctionArgumentType(

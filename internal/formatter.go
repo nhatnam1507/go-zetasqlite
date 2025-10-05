@@ -1722,7 +1722,29 @@ func (n *AlterSchemaStmtNode) FormatSQL(ctx context.Context) (string, error) {
 }
 
 func (n *AlterTableStmtNode) FormatSQL(ctx context.Context) (string, error) {
-	return "", nil
+	if n == nil {
+		return "", nil
+	}
+
+	// Get table name using underscores (like TableSpec.TableName())
+	// This is the actual SQLite table name format
+	namePath := namePathFromContext(ctx)
+	tableName := namePath.format(n.node.NamePath())
+
+	// Get the action list
+	actionList := n.node.AlterActionList()
+	if len(actionList) == 0 {
+		return "", fmt.Errorf("no alter actions found")
+	}
+
+	// Format the first action (we'll handle multiple actions later)
+	action := actionList[0]
+	actionSQL, err := newNode(action).FormatSQL(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	return fmt.Sprintf("ALTER TABLE `%s` %s", tableName, actionSQL), nil
 }
 
 func (n *AlterViewStmtNode) FormatSQL(ctx context.Context) (string, error) {
@@ -1730,11 +1752,66 @@ func (n *AlterViewStmtNode) FormatSQL(ctx context.Context) (string, error) {
 }
 
 func (n *SetOptionsActionNode) FormatSQL(ctx context.Context) (string, error) {
-	return "", nil
+	if n == nil {
+		return "", nil
+	}
+
+	// For now, just return a placeholder since SET OPTIONS is not critical for ADD COLUMN
+	return "SET OPTIONS()", nil
 }
 
 func (n *AddColumnActionNode) FormatSQL(ctx context.Context) (string, error) {
-	return "", nil
+	if n == nil {
+		return "", nil
+	}
+
+	// Get column definition
+	columnDef := n.node.ColumnDefinition()
+	if columnDef == nil {
+		return "", fmt.Errorf("no column definition found")
+	}
+
+	// Get column name
+	columnName := columnDef.Name()
+
+	// Get column type - convert from ZetaSQL type to SQLite type
+	columnType := n.convertZetaSQLTypeToSQLite(columnDef.Type())
+
+	// Check if NOT NULL
+	var notNullClause string
+	if columnDef.Annotations() != nil && columnDef.Annotations().NotNull() {
+		notNullClause = " NOT NULL"
+	}
+
+	return fmt.Sprintf("ADD COLUMN `%s` %s%s", columnName, columnType, notNullClause), nil
+}
+
+// Helper function to convert ZetaSQL types to SQLite types
+func (n *AddColumnActionNode) convertZetaSQLTypeToSQLite(typ types.Type) string {
+	switch typ.Kind() {
+	case types.INT64:
+		return "INTEGER"
+	case types.STRING:
+		return "TEXT"
+	case types.BOOL:
+		return "INTEGER" // SQLite uses INTEGER for boolean
+	case types.DOUBLE:
+		return "REAL"
+	case types.BYTES:
+		return "BLOB"
+	case types.DATE:
+		return "TEXT"
+	case types.TIMESTAMP:
+		return "TEXT"
+	case types.TIME:
+		return "TEXT"
+	case types.DATETIME:
+		return "TEXT"
+	case types.NUMERIC:
+		return "TEXT" // SQLite doesn't have native NUMERIC, use TEXT
+	default:
+		return "TEXT" // Default fallback
+	}
 }
 
 func (n *AddConstraintActionNode) FormatSQL(ctx context.Context) (string, error) {

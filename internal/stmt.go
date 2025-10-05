@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"time"
 
 	ast "github.com/goccy/go-zetasql/resolved_ast"
 )
@@ -14,6 +15,7 @@ var (
 	_ driver.Stmt = &CreateFunctionStmt{}
 	_ driver.Stmt = &DMLStmt{}
 	_ driver.Stmt = &QueryStmt{}
+	_ driver.Stmt = &AlterStmt{}
 )
 
 type CreateTableStmt struct {
@@ -255,4 +257,56 @@ func (s *QueryStmt) Query(args []driver.Value) (driver.Rows, error) {
 
 func (s *QueryStmt) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	return nil, fmt.Errorf("unimplemented QueryContext for QueryStmt")
+}
+
+type AlterStmt struct {
+	stmt          *sql.Stmt
+	conn          *Conn
+	catalog       *Catalog
+	tableName     string
+	operationType AlterOperationType
+}
+
+func (s *AlterStmt) Close() error {
+	return s.stmt.Close()
+}
+
+func (s *AlterStmt) NumInput() int {
+	return 0
+}
+
+func (s *AlterStmt) Exec(args []driver.Value) (driver.Result, error) {
+	if _, err := s.stmt.Exec(args); err != nil {
+		return nil, err
+	}
+	// Update catalog after successful execution (like CreateTableStmt)
+	if err := s.updateCatalog(context.Background()); err != nil {
+		return nil, fmt.Errorf("failed to update catalog: %w", err)
+	}
+	return &Result{conn: s.conn}, nil
+}
+
+func (s *AlterStmt) Query(args []driver.Value) (driver.Rows, error) {
+	return nil, fmt.Errorf("failed to query for AlterStmt")
+}
+
+func (s *AlterStmt) updateCatalog(ctx context.Context) error {
+	existingSpec, exists := s.catalog.tableMap[s.tableName]
+	if !exists {
+		return fmt.Errorf("table %s not found in catalog", s.tableName)
+	}
+
+	// For now, just update the timestamp
+	existingSpec.UpdatedAt = time.Now()
+	return s.catalog.Sync(ctx, s.conn)
+}
+
+func newAlterStmt(stmt *sql.Stmt, conn *Conn, catalog *Catalog, tableName string, operationType AlterOperationType) *AlterStmt {
+	return &AlterStmt{
+		stmt:          stmt,
+		conn:          conn,
+		catalog:       catalog,
+		tableName:     tableName,
+		operationType: operationType,
+	}
 }
